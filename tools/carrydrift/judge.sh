@@ -2,8 +2,9 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: BUSL-1.1
 #
-# judge.sh — судья посадок отправки: находит в диапазоне слияния, определяет у
-# каждого сторону ствола и зовёт `drift.sh`, который и сверяет содержимое.
+# judge.sh — судья посадок отправки. Для исторических слияний находит сторону
+# ствола по графу. Для squash сверяет PR и передаёт `drift.sh` его голову,
+# родителя squash-коммита и фактически опубликованный результат (kacho#3362).
 #
 # Здесь стояло «чистый перенос тела шага конвейера — без единой правки
 # поведения; правки идут следующим коммитом». Это было верно ровно один раз —
@@ -128,6 +129,9 @@ fi
 total=0; clean=0; findings=0; blind=0; nosurface=0; undecided=0
 trunk_refs_count=0; trunk_commits=0
 declare -A DECLARED_HIT=()
+declare -A squash_sources=()
+merge_candidates="$candidates"
+squash_unverified=0
 
 # Перепись печатается ВСЕГДА, включая аварийный выход.
 #
@@ -139,9 +143,80 @@ summary() {
   echo "drift: посадок в прогоне ${total}; сверено чисто ${clean}; находок ${findings};"
   echo "       без поверхности отката ${nosurface}; не сверено ${blind};"
   echo "       сторона ствола не установлена ${undecided}"
+  if [ -n "${LANDING_REF:-}" ]; then
+    echo "       кандидатов squash без подтверждения ${squash_unverified}"
+  fi
   echo "       осмотрено опорных линий ${trunk_refs_count}; коммитов на них ${trunk_commits}"
 }
 trap 'rc=$?; [ "$rc" -eq 0 ] || { echo "::error::судья прервался кодом $rc, не дойдя до вердикта"; summary; }' EXIT
+
+# Результат сверяется по данным GitHub. Поля опубликованного PR связывают SHA
+# с веткой назначения. Ни заголовок, ни имя коммиттера такого факта не дают.
+squash_source_for() {
+  local landed="$1" rows number merged merge_sha target source
+  squash_pr=""; squash_source=""; squash_has_rows=0
+  if [ -z "${GITHUB_REPOSITORY:-}" ] || ! rows=$(gh api --paginate \
+      "repos/$GITHUB_REPOSITORY/commits/$landed/pulls" \
+      --jq '.[] | [.number, (.merged_at != null), .merge_commit_sha, .base.ref, .head.sha] | @tsv'); then
+    echo "   GitHub не подтвердил происхождение коммита ${landed:0:12}: запрос к API не выполнен"
+    return 2
+  fi
+  [ -z "$rows" ] || squash_has_rows=1
+  while IFS=$'\t' read -r number merged merge_sha target source; do
+    [ "$merged" = true ] && [ "$merge_sha" = "$landed" ] && [ "$target" = "$LANDING_REF" ] || continue
+    if ! [[ "$number" =~ ^[0-9]+$ && "$source" =~ ^[0-9a-f]{40}$ ]] || [ "$source" = "$landed" ]; then
+      echo "   некорректная голова PR в ответе для ${landed:0:12}"
+      return 2
+    fi
+    if [ -n "$squash_pr" ] && { [ "$squash_pr" != "$number" ] || [ "$squash_source" != "$source" ]; }; then
+      echo "   несколько подходящих PR для коммита ${landed:0:12}"
+      return 2
+    fi
+    squash_pr="$number"; squash_source="$source"
+  done <<< "$rows"
+  [ -n "$squash_pr" ] || return 1
+  if ! git cat-file -e "$squash_source^{commit}" 2>/dev/null; then
+    if ! git fetch --quiet --no-tags origin "refs/pull/$squash_pr/head" ||
+        [ "$(git rev-parse --verify 'FETCH_HEAD^{commit}' 2>/dev/null)" != "$squash_source" ]; then
+      echo "   голова PR #$squash_pr ($squash_source) недоступна для сверки squash"
+      return 2
+    fi
+  fi
+}
+
+if [ -n "${LANDING_REF:-}" ]; then
+  # Проверка PR ограничена его базой, push — приростом события. На ручном
+  # запуске без базы смотрим только названную вершину.
+  landing_scope=(--no-walk "${HEAD_SHA}")
+  if [ -n "${LANDING_BASE_SHA:-}" ] && [ -n "${LANDING_BASE_SHA//0/}" ]; then
+    landing_scope=("${LANDING_BASE_SHA}..${HEAD_SHA}")
+  fi
+  if ! one_parent=$(git log --first-parent --min-parents=1 --max-parents=1 --format='%H %ce' "${landing_scope[@]}"); then
+    echo "::error::диапазон squash-посадок для $LANDING_REF недоступен"
+    squash_unverified=$((squash_unverified + 1))
+  else
+    while read -r landed committer; do
+      [ -n "$landed" ] || continue
+      # На push в ствол сверяем весь новый первородительский диапазон. На PR
+      # и при ручном запуске достаточно кандидатов, записанных площадкой.
+      [ "${GITHUB_EVENT_NAME:-}" = push ] || [ "$committer" = noreply@github.com ] || continue
+      rc=0
+      squash_source_for "$landed" || rc=$?
+      if [ "$rc" = 0 ]; then
+        squash_sources[$landed]="$squash_source"
+        candidates+=$'\n'"$landed"
+        echo "   GitHub подтвердил squash ${landed:0:12} из PR #$squash_pr в $LANDING_REF"
+      elif [ "$rc" = 2 ] || { [ "${GITHUB_EVENT_NAME:-}" = push ] &&
+          { [ "$squash_has_rows" = 1 ] || [ "$committer" = noreply@github.com ]; }; }; then
+        squash_unverified=$((squash_unverified + 1))
+        echo "   кандидат ${landed:0:12} не сверён как squash в $LANDING_REF"
+      elif [ "${GITHUB_EVENT_NAME:-}" = push ]; then
+        echo "   GitHub не называет PR для прямого коммита ${landed:0:12}"
+      fi
+    done <<< "$one_parent"
+  fi
+fi
+
 # Сторона СТВОЛА определяется по ДОСТИЖИМОСТИ от опорных линий, а не по
 # порядку родителей.
 #
@@ -332,7 +407,7 @@ echo "опорных линий ${trunk_refs_count}; коммитов на их 
 # третья категория и не может ею быть: иначе мелкий клон без ссылок дал бы
 # «вердикт не выносится» на КАЖДОЙ посадке, и гейт молчал бы всегда,
 # оставаясь на вид рабочим.
-if [ -n "${candidates}" ] && [ "$trunk_commits" -eq 0 ]; then
+if [ -n "$merge_candidates" ] && [ "$trunk_commits" -eq 0 ]; then
   echo "::error::опорной линии в дереве ссылок нет — ни main, ни накопительной;"
   echo "       сторону ствола спрашивать не у чего, и обход опорных линий пуст"
   trap - EXIT
@@ -346,75 +421,84 @@ for m in $candidates; do
 
   echo "── посадка $(git log -1 --format='%h %s' "$m")"
 
-  # Ровно один родитель на опорных линиях — он и ствол. Ноль или больше
-  # одного означает, что граф на вопрос не отвечает: вердикт по такой
-  # посадке НЕ выносится, и это говорится словами. Прежде здесь стояло
-  # «берём первого родителя» — решение молчком ровно там, где различить
-  # нечем.
-  # Наивысший присутствующий ранг: ствол бьёт накопительную линию. Как только
-  # родитель на цепи ствола найден, искать дальше нечего — выше ранга нет.
-  best=""
-  for pp in $first $rest; do
-    if on_main "$pp"; then best=0; break; fi
-  done
-  if [ -z "$best" ]; then
+  if [ -n "${squash_sources[$m]:-}" ]; then
+    # У подтверждённой посадки ровно один родитель. Источник приходит из PR.
+    rest="${squash_sources[$m]}"
+  else
+    # Ровно один родитель на опорных линиях — он и ствол. Ноль или больше
+    # одного означает, что граф на вопрос не отвечает: вердикт по такой
+    # посадке НЕ выносится, и это говорится словами. Прежде здесь стояло
+    # «берём первого родителя» — решение молчком ровно там, где различить
+    # нечем.
+    # Наивысший присутствующий ранг: ствол бьёт накопительную линию. Как только
+    # родитель на цепи ствола найден, искать дальше нечего — выше ранга нет.
+    best=""
     for pp in $first $rest; do
-      if on_line "$pp"; then best=1; break; fi
+      if on_main "$pp"; then best=0; break; fi
     done
-  fi
-  trunk_count=0
-  ranked=0
-  for pp in $first $rest; do
-    if on_trunk "$pp"; then ranked=$((ranked + 1)); fi
-    if at_best "$pp"; then trunk_count=$((trunk_count + 1)); fi
-  done
-  if [ "$trunk_count" -ne 1 ]; then
-    undecided=$((undecided + 1))
     if [ -z "$best" ]; then
-      echo "   сторону ствола установить нечем: родителей на опорных линиях 0;"
-    else
-      echo "   сторону ствола установить нечем: на наивысшем присутствующем ранге ${best}"
-      echo "   родителей ${trunk_count} (всего на опорных линиях ${ranked});"
+      for pp in $first $rest; do
+        if on_line "$pp"; then best=1; break; fi
+      done
     fi
-    echo "   вердикт по этой посадке не выносится — это НЕ находка и не чистая сверка"
-    continue
-  fi
-  # Ранжированных родителей больше одного, а решение всё же принято — значит его
-  # принял РАНГ, а не единственность. Случай называется вслух: по этой строке
-  # видно, что судья разобрал догон ствола, а не промолчал о нём.
-  if [ "$ranked" -gt 1 ]; then
-    echo "   родителей на опорных линиях ${ranked}; сторона решена РАНГОМ:"
-    echo "   ствол выше накопительной линии, взят ранг ${best}"
-  fi
-  if ! at_best "$first"; then
-    for pp in $rest; do
-      if at_best "$pp"; then
-        # Список пересобирается СРЕДСТВАМИ ОБОЛОЧКИ, без внешней команды.
-        #
-        # Здесь стоял конвейер с `grep -v`, вычищавшим стволового родителя. У
-        # слияния ровно с двумя родителями вычищать было нечего: grep не находил
-        # ни строки, возвращал единицу, `pipefail` поднимал её на всё
-        # присваивание, а `-e` роняло ШАГ ЦЕЛИКОМ — до печати переписи и до
-        # первой посадки, которую стоило показать. Гейт выходил единицей молча,
-        # и «нашлись находки» снова становилось неотличимо от «не дошли до
-        # проверки» — ровно тот класс, который абзац выше объявляет закрытым.
-        #
-        # Форма, на которой это срабатывало, — не экзотика: слияние линии В
-        # ПОЛОСУ, которым отставшая полоса догоняет линию. То есть гейт падал
-        # тем чаще, чем точнее ему следовали.
-        swapped_rest="$first"
-        for q in $rest; do
-          [ "$q" = "$pp" ] || swapped_rest="$swapped_rest $q"
-        done
-        first="$pp"; rest="$swapped_rest"
-        break
-      fi
+    trunk_count=0
+    ranked=0
+    for pp in $first $rest; do
+      if on_trunk "$pp"; then ranked=$((ranked + 1)); fi
+      if at_best "$pp"; then trunk_count=$((trunk_count + 1)); fi
     done
-    echo "   стороны определены по графу: стволом взят $(git log -1 --format=%h "$first") (не первый родитель)"
+    if [ "$trunk_count" -ne 1 ]; then
+      undecided=$((undecided + 1))
+      if [ -z "$best" ]; then
+        echo "   сторону ствола установить нечем: родителей на опорных линиях 0;"
+      else
+        echo "   сторону ствола установить нечем: на наивысшем присутствующем ранге ${best}"
+        echo "   родителей ${trunk_count} (всего на опорных линиях ${ranked});"
+      fi
+      echo "   вердикт по этой посадке не выносится — это НЕ находка и не чистая сверка"
+      continue
+    fi
+    # Ранжированных родителей больше одного, а решение всё же принято — значит его
+    # принял РАНГ, а не единственность. Случай называется вслух: по этой строке
+    # видно, что судья разобрал догон ствола, а не промолчал о нём.
+    if [ "$ranked" -gt 1 ]; then
+      echo "   родителей на опорных линиях ${ranked}; сторона решена РАНГОМ:"
+      echo "   ствол выше накопительной линии, взят ранг ${best}"
+    fi
+    if ! at_best "$first"; then
+      for pp in $rest; do
+        if at_best "$pp"; then
+          # Список пересобирается СРЕДСТВАМИ ОБОЛОЧКИ, без внешней команды.
+          #
+          # Здесь стоял конвейер с `grep -v`, вычищавшим стволового родителя. У
+          # слияния ровно с двумя родителями вычищать было нечего: grep не находил
+          # ни строки, возвращал единицу, `pipefail` поднимал её на всё
+          # присваивание, а `-e` роняло ШАГ ЦЕЛИКОМ — до печати переписи и до
+          # первой посадки, которую стоило показать. Гейт выходил единицей молча,
+          # и «нашлись находки» снова становилось неотличимо от «не дошли до
+          # проверки» — ровно тот класс, который абзац выше объявляет закрытым.
+          #
+          # Форма, на которой это срабатывало, — не экзотика: слияние линии В
+          # ПОЛОСУ, которым отставшая полоса догоняет линию. То есть гейт падал
+          # тем чаще, чем точнее ему следовали.
+          swapped_rest="$first"
+          for q in $rest; do
+            [ "$q" = "$pp" ] || swapped_rest="$swapped_rest $q"
+          done
+          first="$pp"; rest="$swapped_rest"
+          break
+        fi
+      done
+      echo "   стороны определены по графу: стволом взят $(git log -1 --format=%h "$first") (не первый родитель)"
+    fi
   fi
 
   srcs=$(echo "$rest" | tr ' ' ',' | sed 's/,*$//')
-  base=$(git merge-base "$first" $rest)
+  if ! base=$(git merge-base "$first" $rest) || [ -z "$base" ]; then
+    blind=$((blind + 1))
+    echo "   общая база источника и назначения недоступна"
+    continue
+  fi
   rc=0
   out=$(DRIFT_DECLARED_REV="$declared_rev" \
         bash tools/carrydrift/drift.sh "$base" "$srcs" "$first" "$m" 2>&1) || rc=$?
@@ -495,10 +579,10 @@ if [ -n "${candidates}" ] && git rev-parse --quiet --verify "$declared_rev:$DECL
     path=${line%%[[:space:]]*}
     [ -n "$path" ] || continue
     if [ -n "${DECLARED_HIT[$path]+x}" ]; then continue; fi
-    if [ "$undecided" -ne 0 ]; then
+    if [ "$undecided" -ne 0 ] || [ "$squash_unverified" -ne 0 ]; then
       unproven=$((unproven + 1))
       echo "ПРЕДМЕТ НЕ УСТАНОВЛЕН: $DECLARED_FILE называет $path, ни одна посадка"
-      echo "       его не сняла и не приспособила — но ${undecided} посадок(и) прогона"
+      echo "       его не сняла и не приспособила; часть кандидатов и посадок"
       echo "       вердикта не получили вовсе, и сверка для них не звалась."
       echo "       Молчание этих посадок доказательством отсутствия предмета не"
       echo "       является; запись не объявляется мёртвой и гейта не роняет"
@@ -518,6 +602,11 @@ summary
 echo "       записей перечня, переживших предмет: ${stale};"
 echo "       записей, предмет которых не установлен: ${unproven}"
 
+if [ "$squash_unverified" -ne 0 ] && [ "$findings" -eq 0 ]; then
+  echo "::error::происхождение или источник squash-посадки не сверены"
+  trap - EXIT
+  exit 2
+fi
 if [ "$total" -eq 0 ]; then
   echo "прогон не нёс ни одной посадки — судить нечего, и гейт этого не скрывает"
   trap - EXIT

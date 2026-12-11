@@ -2802,6 +2802,9 @@ jobs:
     needs: [changes]
     name: перенос ветки не откатил ствол
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -2812,8 +2815,8 @@ jobs:
           fetch-depth: 0
           # НАСТОЯЩАЯ ГОЛОВА ВЕТКИ, а не синтетическое слияние запроса.
           #
-          # Этот конвейер идёт ТОЛЬКО на `pull_request`, и `github.sha` там —
-          # коммит, который GitHub создаёт сам: слияние головы с базой. В ветке
+          # На `pull_request` GitHub создаёт для `github.sha` синтетическое
+          # слияние головы с базой. В ветке
           # его нет, посадкой он не является, а его первый родитель — сама база.
           # Гейт, получив его, сверял НОЛЬ файлов и честно объявлял себя слепым;
           # отказ был структурным и повторялся бы на каждом прогоне.
@@ -2860,6 +2863,11 @@ jobs:
           # под образец опорных ссылок не попадает, и без неё у сборки волны в
           # эпик вердикта не получала ни одна посадка (код 5, задача #3240).
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          # Squash в голове PR пришёл в её ветку. На push проверяем саму
+          # опубликованную ветку и связываем результат с исходным PR.
+          LANDING_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          LANDING_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Вся логика — в скрипте: его можно прогнать локально тем же вызовом,
           # а его собственная проба (tools/carrydrift/drift-test.sh) судит судью

@@ -2018,6 +2018,122 @@ case_expiry_is_not_asserted_over_unjudged_landings() {
   rm -rf "$r"
 }
 
+# Фикстура API связывает squash с исходной головой PR. Судья и сравнение
+# содержимого работают на настоящих коммитах синтетического репозитория.
+case_squash_landings() {
+  local r; r=$(newrepo)
+  local tip parent source rejected alternate direct remote clone rows log bin out rc
+  printf 'base\n' > "$r/shared.txt"
+  printf 'base\n' > "$r/branch.txt"
+  commit "$r" "base"
+  git -C "$r" checkout -q -b wave
+  printf 'wave\n' > "$r/branch.txt"
+  commit "$r" "wave change"
+  source=$(git -C "$r" rev-parse HEAD)
+  git -C "$r" checkout -q main
+  printf 'trunk\n' > "$r/shared.txt"
+  commit "$r" "trunk change"
+  parent=$(git -C "$r" rev-parse HEAD)
+
+  git -C "$r" merge -q --squash wave >/dev/null
+  GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com commit "$r" "clean squash"
+  tip=$(git -C "$r" rev-parse HEAD)
+  git -C "$r" checkout -q -b broken "$parent"
+  git -C "$r" merge -q --squash wave >/dev/null
+  printf 'base\n' > "$r/shared.txt"
+  GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL=noreply@github.com commit "$r" "squash silently reverts trunk"
+  rejected=$(git -C "$r" rev-parse HEAD)
+  git -C "$r" checkout -q -b alternate "$parent"
+  git -C "$r" merge -q --squash wave >/dev/null
+  commit "$r" "squash with a different committer"
+  alternate=$(git -C "$r" rev-parse HEAD)
+  git -C "$r" checkout -q main
+  printf 'direct\n' > "$r/direct.txt"
+  commit "$r" "local commit outside a PR"
+  direct=$(git -C "$r" rev-parse HEAD)
+
+  bin=$(mktemp -d)
+  rows="$bin/pr-rows"
+  log="$bin/requests"
+  cat > "$bin/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$1" != api ] || [ "$2" != '--paginate' ] ||
+   [ "$3" != "repos/PRO-Robotech/probe/commits/$HEAD_SHA/pulls" ]; then
+  echo "unexpected API request: $*" >&2
+  exit 2
+fi
+printf '%s\n' "$3" >> "$TEST_LOG"
+[ "${TEST_API_FAILED:-0}" != 1 ] || exit 1
+cat "$TEST_ROWS"
+GH
+  chmod +x "$bin/gh"
+
+  # <каталог> <база> <результат> <ответ GitHub> <код> <сообщение> <случай> [событие ветка]
+  judge_squash_case() {
+    local dir="$1" before="$2" result="$3" result_rows="$4" want="$5" message="$6" label="$7"
+    local event="${8:-push}" ref="${9:-main}" trunk="$3" out rc
+    cases=$((cases + 1))
+    [ "$event" = push ] || trunk="$before"
+    git -C "$dir" update-ref refs/remotes/origin/main "$trunk"
+    printf '%s\n' "$result_rows" > "$rows"
+    : > "$log"
+    out=$(cd "$dir" && PATH="$bin:$PATH" GITHUB_REPOSITORY=PRO-Robotech/probe GITHUB_EVENT_NAME="$event" \
+      TEST_ROWS="$rows" TEST_LOG="$log" BEFORE="$before" HEAD_SHA="$result" \
+      LANDING_REF="$ref" LANDING_BASE_SHA="$before" bash "$JUDGE" 2>&1); rc=$?
+    if [ "$rc" = "$want" ] && [[ "$out" == *"$message"* ]] && [ "$(wc -l < "$log")" -eq 1 ]; then
+      ok "$label"
+    else
+      no "$label (rc=$rc, ожидался $want)" "$out"
+    fi
+  }
+
+  judge_squash_case "$r" "$parent" "$tip" "$(printf '42\ttrue\t%s\tmain\t%s' "$tip" "$source")" \
+    0 "сверено чисто 1" "фактический squash в main сверяет правку ствола"
+  judge_squash_case "$r" "$parent" "$rejected" "$(printf '42\ttrue\t%s\tmain\t%s' "$rejected" "$source")" \
+    1 "ОТКАТ: shared.txt" "фактический squash в main ловит потерянную правку ствола"
+  judge_squash_case "$r" "$parent" "$rejected" "$(printf '42\ttrue\t%s\t123-epic\t%s' "$rejected" "$source")" \
+    1 "ОТКАТ: shared.txt" "запрос эпика сверяет уже влитый в него squash" pull_request 123-epic
+  judge_squash_case "$r" "$parent" "$alternate" "$(printf '42\ttrue\t%s\tmain\t%s' "$alternate" "$source")" \
+    0 "сверено чисто 1" "push находит squash по связи с PR при другом коммиттере"
+  judge_squash_case "$r" "$parent" "$tip" "$(printf '42\ttrue\t%s\tother\t%s' "$tip" "$source")" \
+    2 "не сверён как squash в main" "PR в другую ветку не подтверждает squash в main"
+  judge_squash_case "$r" "$parent" "$tip" "$(printf '42\ttrue\t%s\tmain\t%s' "$rejected" "$source")" \
+    2 "не сверён как squash в main" "другой merge_commit_sha не подтверждает squash"
+  judge_squash_case "$r" "$parent" "$tip" "$(printf '42\tfalse\t%s\tmain\t%s' "$tip" "$source")" \
+    2 "не сверён как squash в main" "открытый PR не подтверждает squash"
+  judge_squash_case "$r" "$tip" "$direct" '' \
+    0 "GitHub не называет PR для прямого коммита" "push отличает прямой коммит по отсутствию PR"
+  TEST_API_FAILED=1 judge_squash_case "$r" "$parent" "$tip" '' \
+    2 "запрос к API не выполнен" "недоступный GitHub не выдаёт зелёное для кандидата squash"
+  judge_squash_case "$r" "$parent" "$tip" "$(printf '42\ttrue\t%s\tmain\t%040d' "$tip" 1)" \
+    2 "голова PR #42" "недоступная исходная голова PR объявлена несверенной"
+
+  cases=$((cases + 1))
+  : > "$log"
+  out=$(cd "$r" && PATH="$bin:$PATH" GITHUB_REPOSITORY=PRO-Robotech/probe TEST_LOG="$log" \
+    BEFORE="$tip" HEAD_SHA="$direct" LANDING_REF= bash "$JUDGE" 2>&1); rc=$?
+  if [ "$rc" = 0 ] && [ ! -s "$log" ]; then
+    ok "локальная проверка истории не обращается к API GitHub"
+  else
+    no "локальная проверка истории потребовала сеть (rc=$rc)" "$out"
+  fi
+
+  remote="$bin/origin.git"; clone="$bin/checkout"
+  git clone -q --bare "$r" "$remote"
+  git --git-dir="$remote" update-ref refs/pull/42/head "$source"
+  git clone -q --single-branch --branch main "file://$remote" "$clone"
+  mkdir -p "$clone/tools/carrydrift"
+  cp "$DRIFT" "$clone/tools/carrydrift/"
+  if git -C "$clone" cat-file -e "$source^{commit}" 2>/dev/null; then
+    cases=$((cases + 1))
+    no "сверка удалённой ветки не выполнялась" "SHA исходного PR уже был в клоне"
+  else
+    judge_squash_case "$clone" "$parent" "$tip" "$(printf '42\ttrue\t%s\tmain\t%s' "$tip" "$source")" \
+      0 "сверено чисто 1" "после удаления ветки источник берётся из refs/pull/42/head"
+  fi
+  rm -rf "$r" "$bin"
+}
+
 echo "проба гейта переноса — синтетические графы"
 case_real_rollback
 case_branch_owns_file
@@ -2060,6 +2176,7 @@ case_loss_beside_a_branch_rename_is_still_named
 case_trunk_rename_of_a_branch_edited_file_is_not_an_adaptation
 case_rollback_beside_a_trunk_rename_is_still_named
 case_expiry_is_not_asserted_over_unjudged_landings
+case_squash_landings
 
 echo
 echo "перепись: случаев ${cases}; прошло ${pass}; упало ${fail}"
