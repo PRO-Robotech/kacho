@@ -196,7 +196,48 @@ func buildSubjectChangeWatcher(
 // Именно это и было предметом kacho#1410: окно потока задавалось сроком жизни
 // соединения (`SubscriptionStreamBudget`), то есть было шире объявленной
 // границы во столько раз, во сколько бюджет больше срока кэша.
+// r4FreshnessProfileTTLSeconds — порог профиля свежести E03/R4 (<= 2s),
+// при котором период перепроса открытых потоков автоматически сужается до <= 1s
+// даже без отдельной ручки KACHO_STREAM_CREDENTIAL_RECHECK_INTERVAL, а потолок
+// fail-closed закрытия при потере подтверждения ограничивается <= 5s (ADR-0005).
+const (
+	r4FreshnessProfileTTLSeconds = 2
+	r4StreamRecheckCeiling       = time.Second
+	r4StreamStaleFactor          = 3
+	r4StreamStaleFloor           = 2 * time.Second
+	r4StreamStaleCeiling         = 5 * time.Second
+)
+
+// streamCredentialStaleAfter вычисляет срок fail-closed закрытия открытых
+// потоков при неподтверждённом перепросе удостоверения. В профиле свежести
+// E03/R4 (IntrospectionCacheTTLSeconds <= 2s) потолок удерживается в пределах
+// <= 5s (например, 3s при периоде 1s), не навязывая 10-секундный пол; для
+// прежнего профиля (> 2s) сохраняется revocationStaleAfter.
+func streamCredentialStaleAfter(cfg config.Config, pollInterval time.Duration) time.Duration {
+	if cfg.IntrospectionCacheTTLSeconds > 0 && cfg.IntrospectionCacheTTLSeconds <= r4FreshnessProfileTTLSeconds {
+		stale := pollInterval * r4StreamStaleFactor
+		if stale < r4StreamStaleFloor {
+			stale = r4StreamStaleFloor
+		}
+		if stale > r4StreamStaleCeiling {
+			stale = r4StreamStaleCeiling
+		}
+		return stale
+	}
+	return revocationStaleAfter(pollInterval)
+}
+
 func credentialRecheckInterval(cfg config.Config) time.Duration {
+	if cfg.StreamCredentialRecheckInterval > 0 {
+		return cfg.StreamCredentialRecheckInterval
+	}
+	if cfg.IntrospectionCacheTTLSeconds > 0 && cfg.IntrospectionCacheTTLSeconds <= r4FreshnessProfileTTLSeconds {
+		d := time.Duration(cfg.IntrospectionCacheTTLSeconds) * time.Second
+		if d > r4StreamRecheckCeiling {
+			return r4StreamRecheckCeiling
+		}
+		return d
+	}
 	return time.Duration(cfg.IntrospectionCacheTTLSeconds) * time.Second
 }
 
@@ -233,15 +274,31 @@ func buildStreamRevocationSweeper(
 			"спросить про отзыв удостоверения открытого потока не у кого, и перепрос " +
 			"не отказал бы ни разу просто потому, что никуда не дозванивается")
 	}
-	interval := credentialRecheckInterval(cfg)
-	if interval <= 0 {
+	if cfg.StreamCredentialRecheckInterval < 0 {
+		return nil, fmt.Errorf(
+			"streamrevocation: KACHO_STREAM_CREDENTIAL_RECHECK_INTERVAL = %v — отрицательный период не допускается",
+			cfg.StreamCredentialRecheckInterval)
+	}
+	if cfg.IntrospectionCacheTTLSeconds <= 0 {
 		return nil, fmt.Errorf(
 			"streamrevocation: KACHO_INTROSPECTION_CACHE_TTL_SECONDS = %d — из него выводится "+
 				"объявленное окно отзыва для открытого соединения, и неположительное означает, "+
 				"что окна нет вовсе",
 			cfg.IntrospectionCacheTTLSeconds)
 	}
-	staleAfter := revocationStaleAfter(interval)
+	requestWindow := time.Duration(cfg.IntrospectionCacheTTLSeconds) * time.Second
+	interval := credentialRecheckInterval(cfg)
+	if interval <= 0 {
+		return nil, fmt.Errorf(
+			"streamrevocation: период перепроса %v неположителен", interval)
+	}
+	if interval > requestWindow {
+		return nil, fmt.Errorf(
+			"streamrevocation: KACHO_STREAM_CREDENTIAL_RECHECK_INTERVAL (%v) шире "+
+				"KACHO_INTROSPECTION_CACHE_TTL_SECONDS (%v) — перепрос потока может только сужать окно",
+			interval, requestWindow)
+	}
+	staleAfter := streamCredentialStaleAfter(cfg, interval)
 	if staleAfter >= cfg.SubscriptionStreamBudget {
 		return nil, fmt.Errorf(
 			"streamrevocation: срок неподтверждённого перепроса %v не меньше срока жизни потока %v — "+

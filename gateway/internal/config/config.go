@@ -592,6 +592,13 @@ type Config struct {
 	// IntrospectionCacheTTLSeconds — TTL для introspection-cache entries (sec).
 	IntrospectionCacheTTLSeconds int `envconfig:"KACHO_INTROSPECTION_CACHE_TTL_SECONDS" default:"5"`
 
+	// StreamCredentialRecheckInterval — опциональное явное сужение интервала
+	// перепроверки удостоверений открытых потоков (например, 1s в профиле
+	// свежести E03/R4). Ноль — выводится автоматически из IntrospectionCacheTTLSeconds
+	// (в профиле <= 2s сужается до 1s, иначе равен IntrospectionCacheTTLSeconds).
+	// Никогда не может быть шире IntrospectionCacheTTLSeconds (отказ старта).
+	StreamCredentialRecheckInterval time.Duration `envconfig:"KACHO_STREAM_CREDENTIAL_RECHECK_INTERVAL" default:"0s"`
+
 	// IntrospectionCacheSize — LRU capacity для introspection cache (entries).
 	IntrospectionCacheSize int `envconfig:"KACHO_INTROSPECTION_CACHE_SIZE" default:"10000"`
 
