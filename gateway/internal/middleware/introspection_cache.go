@@ -94,6 +94,12 @@ var ErrTokenInactive = errors.New("token is not active (revoked or expired upstr
 // the caller manages to infer from an error string.
 var ErrIntrospectionMisconfigured = errors.New("introspection endpoint is misconfigured")
 
+// ErrIntrospectionStale — the authority returned `active=true` with a
+// `fresh_until` horizon that has already elapsed (`fresh_until <= now`).
+// Positive confirmation past its freshness bound MUST fail closed rather than
+// granting access (ADR-0005, kaname#1186).
+var ErrIntrospectionStale = errors.New("introspection positive confirmation fresh_until has elapsed")
+
 // defaultIntrospectionTimeout bounds one introspection round-trip.
 //
 // This is a blocking step on the request path, so the budget is what an unwell
@@ -120,15 +126,17 @@ const defaultIntrospectionTimeout = time.Second
 // second of doing so.
 const introspectionFailureWindow = time.Second
 
-// IntrospectionResult — minimal RFC 7662 section 2.2 response shape. An authority
-// may return many more fields; we keep only what downstream needs.
+// IntrospectionResult — minimal RFC 7662 section 2.2 response shape plus
+// authoritative freshness bound (E03/R4). An authority may return many more
+// fields; we keep only what downstream needs.
 type IntrospectionResult struct {
-	Active   bool   `json:"active"`
-	Subject  string `json:"sub,omitempty"`
-	Scope    string `json:"scope,omitempty"`
-	ExpiryAt int64  `json:"exp,omitempty"`
-	ClientID string `json:"client_id,omitempty"`
-	TokenUse string `json:"token_use,omitempty"`
+	Active     bool   `json:"active"`
+	Subject    string `json:"sub,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	ExpiryAt   int64  `json:"exp,omitempty"`
+	ClientID   string `json:"client_id,omitempty"`
+	TokenUse   string `json:"token_use,omitempty"`
+	FreshUntil string `json:"fresh_until,omitempty"`
 }
 
 // IntrospectionCache — LRU + TTL over the shared lrucache primitive. The
@@ -366,11 +374,13 @@ func (c *IntrospectionCache) fetchAndRecord(ctx context.Context, jti, rawToken s
 	// reachable, so any breaker state established by earlier silences is stale.
 	c.breaker.recordAnswered()
 
-	// Store negative + positive — TTL bounded by exp.
+	// Store negative + positive — TTL bounded by exp AND upstream fresh_until.
 	// If exp is already in the past we treat the token as inactive and skip
-	// caching the (stale) positive result. Defense: an attacker may not race
-	// past the introspection result before exp slips by; we re-introspect on
-	// next call so the authority's fresh `active=false` is reflected immediately.
+	// caching the (stale) positive result. If the authority advertises an
+	// explicit fresh_until bound (E03/R4), we clamp the positive entry strictly
+	// to min(local_ttl, fresh_until-now, exp-now) and NEVER extend freshness;
+	// a malformed fresh_until fails closed as misconfiguration, and an already
+	// elapsed fresh_until MUST fail closed unambiguously (ErrIntrospectionStale).
 	ttl := c.ttl
 	if res.ExpiryAt > 0 {
 		// Route the exp clamp through the injectable clock (c.now), not the real
@@ -383,6 +393,21 @@ func (c *IntrospectionCache) fetchAndRecord(ctx context.Context, jti, rawToken s
 		}
 		if untilExp < ttl {
 			ttl = untilExp
+		}
+	}
+	if res.Active && res.FreshUntil != "" {
+		freshUntil, perr := time.Parse(time.RFC3339Nano, res.FreshUntil)
+		if perr != nil {
+			misErr := fmt.Errorf("%w: invalid fresh_until %q: %w", ErrIntrospectionMisconfigured, res.FreshUntil, perr)
+			c.rememberMisconfigured(misErr)
+			return IntrospectionResult{}, misErr
+		}
+		untilFresh := freshUntil.Sub(c.now())
+		if untilFresh <= 0 {
+			return IntrospectionResult{}, fmt.Errorf("%w: fresh_until=%s", ErrIntrospectionStale, res.FreshUntil)
+		}
+		if untilFresh < ttl {
+			ttl = untilFresh
 		}
 	}
 	c.cache.PutIfGenWithTTL(jti, res, ttl, gen)
@@ -443,6 +468,14 @@ func (c *IntrospectionCache) misconfiguredVerdict() (error, bool) {
 func (c *IntrospectionCache) Invalidate(jti string) {
 	c.cache.InvalidateWhere(func(k string) bool { return k == jti })
 	c.failures.InvalidateWhere(func(k string) bool { return k == jti })
+}
+
+// FlushAll evicts every cached positive/negative introspection entry and bumps
+// invalidation generations so in-flight responses computed against pre-revocation
+// state cannot repopulate stale verdicts after a provider/key revocation event.
+func (c *IntrospectionCache) FlushAll() {
+	c.cache.InvalidateWhere(func(string) bool { return true })
+	c.failures.InvalidateWhere(func(string) bool { return true })
 }
 
 // Len returns current cache size; used by tests / observability.

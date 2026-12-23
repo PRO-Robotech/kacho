@@ -420,6 +420,8 @@ func main() {
 	// ourTokenRevocation — читатель сверки наших токенов; тот же экземпляр
 	// получает перепрос открытых потоков (kacho#2900). Ноль — издатель не принят.
 	var ourTokenRevocation middleware.TokenRevocationChecker
+	var platformCacheRef *middleware.IntrospectionCache
+	var platformHopClientRef *http.Client
 	if platformAccepted {
 		platformHopClient, phErr := newPlatformRevocationHopClient(
 			cfg.PlatformTokenRevocationCAFile,
@@ -444,6 +446,8 @@ func main() {
 		}
 		authInterceptor = authInterceptor.WithPlatformRevocationCheck(platformCache, 0)
 		ourTokenRevocation = platformCache
+		platformCacheRef = platformCache
+		platformHopClientRef = platformHopClient
 		logger.Info("revocation of OUR OWN tokens is read on presentation",
 			"authority_pinned", strings.TrimSpace(cfg.PlatformTokenRevocationCAFile) != "",
 			// Личность на хопе — в самоотчёте, а не только в настройках:
@@ -940,6 +944,21 @@ func main() {
 		log.Fatalf("subscription credential recheck: %v", csErr)
 	}
 	go credentialSweeper.Run(ctx)
+	if platformCacheRef != nil {
+		if invURL := middleware.DeriveFederationInvalidationsURL(cfg.PlatformTokenRevocationURL); invURL != "" {
+			if fedWatcher, fwErr := middleware.NewFederationInvalidationWatcher(middleware.FederationInvalidationWatcherConfig{
+				FeedURL:      invURL,
+				HTTPClient:   platformHopClientRef,
+				Cache:        platformCacheRef,
+				OnRevocation: func(sweepCtx context.Context) { credentialSweeper.Sweep(sweepCtx) },
+				PollInterval: 250 * time.Millisecond,
+				Logger:       logger,
+			}); fwErr == nil {
+				go fedWatcher.Run(ctx)
+				logger.Info("workload federation invalidation watcher started", "feed_url", invURL)
+			}
+		}
+	}
 	// Самоотчёт называет ОБЕ величины: окно, в пределах которого отзыв доезжает
 	// до открытого соединения, и срок, после которого молчание авторитета само
 	// становится решением закрыть. Молчание о втором сделало бы «fail-closed
